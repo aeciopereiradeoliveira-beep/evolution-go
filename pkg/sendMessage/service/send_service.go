@@ -2087,6 +2087,26 @@ func stringPointer(s string) *string {
 // The thumbnail keeps the original aspect ratio and is capped at maxWidth
 // pixels wide. It returns nil if the image cannot be decoded so callers can
 // fall back to sending the message without a preview thumbnail.
+func getImageDimensions(fileData []byte) (uint32, uint32) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(fileData))
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 {
+		return 0, 0
+	}
+	return uint32(cfg.Width), uint32(cfg.Height)
+}
+
+func convertWebPToJPEG(fileData []byte) ([]byte, error) {
+	img, err := webp.Decode(bytes.NewReader(fileData))
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func makeJPEGThumbnail(fileData []byte, maxWidth int) []byte {
 	if maxWidth < 1 {
 		maxWidth = 72
@@ -2115,18 +2135,72 @@ func makeJPEGThumbnail(fileData []byte, maxWidth int) []byte {
 
 	thumbImg := image.NewRGBA(image.Rect(0, 0, thumbWidth, thumbHeight))
 	for y := 0; y < thumbHeight; y++ {
+		srcYf := (float64(y)+0.5)*float64(srcHeight)/float64(thumbHeight) - 0.5
+		if srcYf < 0 {
+			srcYf = 0
+		}
+		y0 := int(srcYf)
+		y1 := y0 + 1
+		if y1 >= srcHeight {
+			y1 = srcHeight - 1
+		}
+		wy := srcYf - float64(y0)
+		if wy < 0 {
+			wy = 0
+		}
+
 		for x := 0; x < thumbWidth; x++ {
-			srcX := x * srcWidth / thumbWidth
-			srcY := y * srcHeight / thumbHeight
-			thumbImg.Set(x, y, img.At(srcX+bounds.Min.X, srcY+bounds.Min.Y))
+			srcXf := (float64(x)+0.5)*float64(srcWidth)/float64(thumbWidth) - 0.5
+			if srcXf < 0 {
+				srcXf = 0
+			}
+			x0 := int(srcXf)
+			x1 := x0 + 1
+			if x1 >= srcWidth {
+				x1 = srcWidth - 1
+			}
+			wx := srcXf - float64(x0)
+			if wx < 0 {
+				wx = 0
+			}
+
+			r00, g00, b00, a00 := img.At(x0+bounds.Min.X, y0+bounds.Min.Y).RGBA()
+			r10, g10, b10, a10 := img.At(x1+bounds.Min.X, y0+bounds.Min.Y).RGBA()
+			r01, g01, b01, a01 := img.At(x0+bounds.Min.X, y1+bounds.Min.Y).RGBA()
+			r11, g11, b11, a11 := img.At(x1+bounds.Min.X, y1+bounds.Min.Y).RGBA()
+
+			w00 := (1 - wx) * (1 - wy)
+			w10 := wx * (1 - wy)
+			w01 := (1 - wx) * wy
+			w11 := wx * wy
+
+			r := uint32(float64(r00)*w00 + float64(r10)*w10 + float64(r01)*w01 + float64(r11)*w11)
+			g := uint32(float64(g00)*w00 + float64(g10)*w10 + float64(g01)*w01 + float64(g11)*w11)
+			b := uint32(float64(b00)*w00 + float64(b10)*w10 + float64(b01)*w01 + float64(b11)*w11)
+			a := uint32(float64(a00)*w00 + float64(a10)*w10 + float64(a01)*w01 + float64(a11)*w11)
+
+			off := thumbImg.PixOffset(x, y)
+			thumbImg.Pix[off+0] = uint8(r >> 8)
+			thumbImg.Pix[off+1] = uint8(g >> 8)
+			thumbImg.Pix[off+2] = uint8(b >> 8)
+			thumbImg.Pix[off+3] = uint8(a >> 8)
 		}
 	}
 
-	var thumbBuf bytes.Buffer
-	if err := jpeg.Encode(&thumbBuf, thumbImg, &jpeg.Options{Quality: 50}); err != nil {
-		return nil
+	// Mantém nitidez alta respeitando o limite seguro de tamanho do WhatsApp (~40 KB)
+	qualities := []int{82, 70, 58, 45}
+	var lastBytes []byte
+	for _, q := range qualities {
+		var thumbBuf bytes.Buffer
+		if err := jpeg.Encode(&thumbBuf, thumbImg, &jpeg.Options{Quality: q}); err != nil {
+			return nil
+		}
+		lastBytes = thumbBuf.Bytes()
+		if len(lastBytes) <= 40*1024 {
+			return lastBytes
+		}
 	}
-	return thumbBuf.Bytes()
+	return lastBytes
 }
 
 // makePDFThumbnail rasterizes the first page of a PDF into a JPEG thumbnail
@@ -3238,7 +3312,10 @@ func (s *sendService) sendStatusMedia(client *whatsmeow.Client, data *StatusMedi
 			return nil, fmt.Errorf("invalid file format: '%s'. Only 'image/jpeg', 'image/png' and 'image/webp' are accepted", mimeType)
 		}
 		if mimeType == "image/webp" {
-			mimeType = "image/jpeg"
+				if converted, convErr := convertWebPToJPEG(fileData); convErr == nil {
+					fileData = converted
+				}
+				mimeType = "image/jpeg"
 		}
 		uploadType = whatsmeow.MediaImage
 	case "video":
@@ -3262,22 +3339,48 @@ func (s *sendService) sendStatusMedia(client *whatsmeow.Client, data *StatusMedi
 
 	switch data.Type {
 	case "image":
-		// Generate a JPEG preview thumbnail so status/story images render an
-		// inline preview instead of the gray camera placeholder. On failure
-		// jpegThumb is nil and the status is posted without a preview.
-		jpegThumb := makeJPEGThumbnail(fileData, 72)
-		media = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
-			Caption:       proto.String(data.Caption),
-			URL:           proto.String(uploaded.URL),
-			DirectPath:    proto.String(uploaded.DirectPath),
-			MediaKey:      uploaded.MediaKey,
-			Mimetype:      proto.String(mimeType),
-			FileEncSHA256: uploaded.FileEncSHA256,
-			FileSHA256:    uploaded.FileSHA256,
-			FileLength:    proto.Uint64(uint64(len(fileData))),
-			JPEGThumbnail: jpegThumb,
-		}}
-		mediaType = "ImageMessage"
+			thumbWidth := 72
+			if isNewsletter {
+				thumbWidth = 480
+			}
+			jpegThumb := makeJPEGThumbnail(fileData, thumbWidth)
+			imgW, imgH := getImageDimensions(fileData)
+			if isNewsletter {
+				// Newsletter: sem criptografia (sem MediaKey e FileEncSHA256)
+				imgMsg := &waE2E.ImageMessage{
+					Caption:       proto.String(data.Caption),
+					URL:           &uploaded.URL,
+					DirectPath:    &uploaded.DirectPath,
+					Mimetype:      proto.String(mimeType),
+					FileSHA256:    uploaded.FileSHA256,
+					FileLength:    &uploaded.FileLength,
+					JPEGThumbnail: jpegThumb,
+				}
+				if imgW > 0 && imgH > 0 {
+					imgMsg.Width = proto.Uint32(imgW)
+					imgMsg.Height = proto.Uint32(imgH)
+				}
+				media = &waE2E.Message{ImageMessage: imgMsg}
+			} else {
+				// Normal: com criptografia
+				imgMsg := &waE2E.ImageMessage{
+					Caption:       proto.String(data.Caption),
+					URL:           proto.String(uploaded.URL),
+					DirectPath:    proto.String(uploaded.DirectPath),
+					MediaKey:      uploaded.MediaKey,
+					Mimetype:      proto.String(mimeType),
+					FileEncSHA256: uploaded.FileEncSHA256,
+					FileSHA256:    uploaded.FileSHA256,
+					FileLength:    proto.Uint64(uint64(len(fileData))),
+					JPEGThumbnail: jpegThumb,
+				}
+				if imgW > 0 && imgH > 0 {
+					imgMsg.Width = proto.Uint32(imgW)
+					imgMsg.Height = proto.Uint32(imgH)
+				}
+				media = &waE2E.Message{ImageMessage: imgMsg}
+			}
+			mediaType = "ImageMessage"
 	case "video":
 		media = &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
 			Caption:       proto.String(data.Caption),
