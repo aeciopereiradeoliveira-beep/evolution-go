@@ -972,6 +972,9 @@ func (s *sendService) sendMediaFileWithRetry(data *MediaStruct, fileData []byte,
 				return nil, errors.New(errMsg)
 			}
 			if mimeType == "image/webp" {
+				if converted, convErr := convertWebPToJPEG(fileData); convErr == nil {
+					fileData = converted
+				}
 				mimeType = "image/jpeg"
 			}
 			uploadType = whatsmeow.MediaImage
@@ -1272,6 +1275,9 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 				return nil, errors.New(errMsg)
 			}
 			if mimeType == "image/webp" {
+				if converted, convErr := convertWebPToJPEG(fileData); convErr == nil {
+					fileData = converted
+				}
 				mimeType = "image/jpeg"
 			}
 			uploadType = whatsmeow.MediaImage
@@ -1339,13 +1345,14 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 
 		switch data.Type {
 		case "image":
-			// Generate a JPEG preview thumbnail for better client UX (iOS in
-			// particular). On failure jpegThumb is nil and the message is sent
-			// without a preview rather than failing the request.
-			jpegThumb := makeJPEGThumbnail(fileData, 72)
+			thumbWidth := 72
 			if isNewsletter {
-				// Newsletter: sem criptografia (sem MediaKey e FileEncSHA256)
-				media = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+				thumbWidth = 480
+			}
+			jpegThumb := makeJPEGThumbnail(fileData, thumbWidth)
+			imgW, imgH := getImageDimensions(fileData)
+			if isNewsletter {
+				imgMsg := &waE2E.ImageMessage{
 					Caption:       proto.String(data.Caption),
 					URL:           &uploaded.URL,
 					DirectPath:    &uploaded.DirectPath,
@@ -1353,10 +1360,14 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 					FileSHA256:    uploaded.FileSHA256,
 					FileLength:    &uploaded.FileLength,
 					JPEGThumbnail: jpegThumb,
-				}}
+				}
+				if imgW > 0 && imgH > 0 {
+					imgMsg.Width = proto.Uint32(imgW)
+					imgMsg.Height = proto.Uint32(imgH)
+				}
+				media = &waE2E.Message{ImageMessage: imgMsg}
 			} else {
-				// Normal: com criptografia
-				media = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+				imgMsg := &waE2E.ImageMessage{
 					Caption:       proto.String(data.Caption),
 					URL:           proto.String(uploaded.URL),
 					DirectPath:    proto.String(uploaded.DirectPath),
@@ -1366,7 +1377,12 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 					FileSHA256:    uploaded.FileSHA256,
 					FileLength:    proto.Uint64(uint64(len(fileData))),
 					JPEGThumbnail: jpegThumb,
-				}}
+				}
+				if imgW > 0 && imgH > 0 {
+					imgMsg.Width = proto.Uint32(imgW)
+					imgMsg.Height = proto.Uint32(imgH)
+				}
+				media = &waE2E.Message{ImageMessage: imgMsg}
 			}
 			mediaType = "ImageMessage"
 		case "video":
@@ -3339,48 +3355,25 @@ func (s *sendService) sendStatusMedia(client *whatsmeow.Client, data *StatusMedi
 
 	switch data.Type {
 	case "image":
-			thumbWidth := 72
-			if isNewsletter {
-				thumbWidth = 480
-			}
-			jpegThumb := makeJPEGThumbnail(fileData, thumbWidth)
-			imgW, imgH := getImageDimensions(fileData)
-			if isNewsletter {
-				// Newsletter: sem criptografia (sem MediaKey e FileEncSHA256)
-				imgMsg := &waE2E.ImageMessage{
-					Caption:       proto.String(data.Caption),
-					URL:           &uploaded.URL,
-					DirectPath:    &uploaded.DirectPath,
-					Mimetype:      proto.String(mimeType),
-					FileSHA256:    uploaded.FileSHA256,
-					FileLength:    &uploaded.FileLength,
-					JPEGThumbnail: jpegThumb,
-				}
-				if imgW > 0 && imgH > 0 {
-					imgMsg.Width = proto.Uint32(imgW)
-					imgMsg.Height = proto.Uint32(imgH)
-				}
-				media = &waE2E.Message{ImageMessage: imgMsg}
-			} else {
-				// Normal: com criptografia
-				imgMsg := &waE2E.ImageMessage{
-					Caption:       proto.String(data.Caption),
-					URL:           proto.String(uploaded.URL),
-					DirectPath:    proto.String(uploaded.DirectPath),
-					MediaKey:      uploaded.MediaKey,
-					Mimetype:      proto.String(mimeType),
-					FileEncSHA256: uploaded.FileEncSHA256,
-					FileSHA256:    uploaded.FileSHA256,
-					FileLength:    proto.Uint64(uint64(len(fileData))),
-					JPEGThumbnail: jpegThumb,
-				}
-				if imgW > 0 && imgH > 0 {
-					imgMsg.Width = proto.Uint32(imgW)
-					imgMsg.Height = proto.Uint32(imgH)
-				}
-				media = &waE2E.Message{ImageMessage: imgMsg}
-			}
-			mediaType = "ImageMessage"
+		jpegThumb := makeJPEGThumbnail(fileData, 72)
+		imgW, imgH := getImageDimensions(fileData)
+		imgMsg := &waE2E.ImageMessage{
+			Caption:       proto.String(data.Caption),
+			URL:           proto.String(uploaded.URL),
+			DirectPath:    proto.String(uploaded.DirectPath),
+			MediaKey:      uploaded.MediaKey,
+			Mimetype:      proto.String(mimeType),
+			FileEncSHA256: uploaded.FileEncSHA256,
+			FileSHA256:    uploaded.FileSHA256,
+			FileLength:    proto.Uint64(uint64(len(fileData))),
+			JPEGThumbnail: jpegThumb,
+		}
+		if imgW > 0 && imgH > 0 {
+			imgMsg.Width = proto.Uint32(imgW)
+			imgMsg.Height = proto.Uint32(imgH)
+		}
+		media = &waE2E.Message{ImageMessage: imgMsg}
+		mediaType = "ImageMessage"
 	case "video":
 		media = &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
 			Caption:       proto.String(data.Caption),
