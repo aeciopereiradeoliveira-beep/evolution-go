@@ -714,7 +714,7 @@ func (s *sendService) sendLinkWithRetry(data *LinkStruct, instance *instance_mod
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] SendLink attempt %d/%d", instance.Id, attempt, maxRetries)
 
-		_, err := s.ensureClientConnectedWithRetry(instance.Id, 2)
+		client, err := s.ensureClientConnectedWithRetry(instance.Id, 2)
 		if err != nil {
 			if attempt == maxRetries {
 				return nil, err
@@ -723,44 +723,82 @@ func (s *sendService) sendLinkWithRetry(data *LinkStruct, instance *instance_mod
 		}
 
 		matchedText := findURL(data.Text)
+		if matchedText == "" && data.Url != "" {
+			matchedText = data.Url
+		}
 
-		if matchedText != "" {
-			title, description, imgUrl, err := fetchLinkMetadata(matchedText)
-			if err != nil {
-				if attempt == maxRetries {
-					return nil, err
+		// Só busca metadados da página se algum campo não foi enviado no JSON
+		if matchedText != "" && (data.Title == "" || data.Description == "" || data.ImgUrl == "") {
+			title, description, imgUrl, metaErr := fetchLinkMetadata(matchedText)
+			if metaErr == nil {
+				if data.Title == "" {
+					data.Title = title
 				}
-				continue
+				if data.Description == "" {
+					data.Description = description
+				}
+				if data.ImgUrl == "" {
+					data.ImgUrl = imgUrl
+				}
 			}
-
-			data.Title = title
-			data.Description = description
-			data.ImgUrl = imgUrl
 		}
 
 		var fileData []byte
 		if data.ImgUrl != "" {
-			resp, err := http.Get(data.ImgUrl)
-			if err != nil {
-				if attempt == maxRetries {
-					return nil, err
-				}
-				continue
+			resp, imgErr := http.Get(data.ImgUrl)
+			if imgErr == nil {
+				fileData, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
 			}
-			defer resp.Body.Close()
-			fileData, _ = io.ReadAll(resp.Body)
 		}
 
-		previewType := waE2E.ExtendedTextMessage_VIDEO
+		isNewsletter := strings.Contains(data.Number, "@newsletter")
+		previewType := waE2E.ExtendedTextMessage_NONE
+		extMsg := &waE2E.ExtendedTextMessage{
+			Text:        &data.Text,
+			Title:       &data.Title,
+			MatchedText: &matchedText,
+			Description: &data.Description,
+			PreviewType: &previewType,
+		}
+
+		if len(fileData) > 0 {
+			mime, _ := mimetype.DetectReader(bytes.NewReader(fileData))
+			if mime != nil && mime.String() == "image/webp" {
+				if converted, convErr := convertWebPToJPEG(fileData); convErr == nil {
+					fileData = converted
+				}
+			}
+
+			extMsg.JPEGThumbnail = makeJPEGThumbnail(fileData, 160)
+			imgW, imgH := getImageDimensions(fileData)
+
+			var uploaded whatsmeow.UploadResponse
+			var upErr error
+			if isNewsletter {
+				uploaded, upErr = client.UploadNewsletter(context.Background(), fileData, whatsmeow.MediaImage)
+			} else {
+				uploaded, upErr = client.Upload(context.Background(), fileData, whatsmeow.MediaLinkThumbnail)
+			}
+
+			if upErr == nil {
+				extMsg.ThumbnailDirectPath = proto.String(uploaded.DirectPath)
+				extMsg.ThumbnailSHA256 = uploaded.FileSHA256
+				if !isNewsletter {
+					extMsg.ThumbnailEncSHA256 = uploaded.FileEncSHA256
+					extMsg.MediaKey = uploaded.MediaKey
+				}
+				if imgW > 0 && imgH > 0 {
+					extMsg.ThumbnailWidth = proto.Uint32(imgW)
+					extMsg.ThumbnailHeight = proto.Uint32(imgH)
+				}
+			} else {
+				s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] SendLink thumbnail upload failed: %v", instance.Id, upErr)
+			}
+		}
+
 		msg := &waE2E.Message{
-			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-				Text:          &data.Text,
-				Title:         &data.Title,
-				MatchedText:   &matchedText,
-				JPEGThumbnail: fileData,
-				Description:   &data.Description,
-				PreviewType:   &previewType,
-			},
+			ExtendedTextMessage: extMsg,
 		}
 
 		message, err := s.SendMessage(instance, msg, "ExtendedTextMessage", &SendDataStruct{
@@ -774,7 +812,6 @@ func (s *sendService) sendLinkWithRetry(data *LinkStruct, instance *instance_mod
 		})
 
 		if err != nil {
-			// Check if it's a client disconnection error
 			if strings.Contains(err.Error(), "client disconnected") || strings.Contains(err.Error(), "no active session") {
 				s.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] SendLink failed due to disconnection on attempt %d/%d: %v", instance.Id, attempt, maxRetries, err)
 				if attempt < maxRetries {
