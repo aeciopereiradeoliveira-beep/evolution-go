@@ -1347,7 +1347,7 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 		case "image":
 			thumbWidth := 72
 			if isNewsletter {
-				thumbWidth = 480
+				thumbWidth = 160
 			}
 			jpegThumb := makeJPEGThumbnail(fileData, thumbWidth)
 			imgW, imgH := getImageDimensions(fileData)
@@ -2204,7 +2204,7 @@ func makeJPEGThumbnail(fileData []byte, maxWidth int) []byte {
 	}
 
 	// Mantém nitidez alta respeitando o limite seguro de tamanho do WhatsApp (~40 KB)
-	qualities := []int{82, 70, 58, 45}
+	qualities := []int{65, 50, 38, 28, 20}
 	var lastBytes []byte
 	for _, q := range qualities {
 		var thumbBuf bytes.Buffer
@@ -2212,7 +2212,7 @@ func makeJPEGThumbnail(fileData []byte, maxWidth int) []byte {
 			return nil
 		}
 		lastBytes = thumbBuf.Bytes()
-		if len(lastBytes) <= 40*1024 {
+		if len(lastBytes) <= 8*1024 {
 			return lastBytes
 		}
 	}
