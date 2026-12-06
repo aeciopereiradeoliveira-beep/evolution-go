@@ -22,6 +22,7 @@ func NewJIDValidationMiddleware() *JIDValidationMiddleware {
 }
 
 // ValidateJIDFields validates and normalizes JID fields in request body
+// Supports string, []string (arrays like participants/groupJid) and types.JID objects
 func (m *JIDValidationMiddleware) ValidateJIDFields(fieldNames ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Only process JSON requests
@@ -59,24 +60,84 @@ func (m *JIDValidationMiddleware) ValidateJIDFields(fieldNames ...string) gin.Ha
 		modified := false
 		for _, fieldName := range fieldNames {
 			if value, exists := requestData[fieldName]; exists {
-				if strValue, ok := value.(string); ok && strValue != "" {
-					// Validate and normalize the JID
-					normalizedJID, err := utils.CreateJID(strValue)
-					if err != nil {
+				switch v := value.(type) {
+				case string:
+					if strings.TrimSpace(v) == "" {
 						c.JSON(http.StatusBadRequest, gin.H{
-							"error": fmt.Sprintf("Invalid %s format: %s", fieldName, err.Error()),
+							"error": fmt.Sprintf("%s is required and cannot be empty", fieldName),
 						})
 						c.Abort()
 						return
 					}
 
-					// Update the value if it was normalized
-					if normalizedJID != strValue {
-						requestData[fieldName] = normalizedJID
-						modified = true
-						logger.LogDebug("Normalized %s from %s to %s", fieldName, strValue, normalizedJID)
+					if !strings.HasSuffix(v, "@lid") {
+						normalizedJID, err := utils.CreateJID(v)
+						if err != nil {
+							c.JSON(http.StatusBadRequest, gin.H{
+								"error": fmt.Sprintf("Invalid %s format: %s", fieldName, err.Error()),
+							})
+							c.Abort()
+							return
+						}
+
+						if normalizedJID != v {
+							requestData[fieldName] = normalizedJID
+							modified = true
+							logger.LogDebug("Normalized %s from %s to %s", fieldName, v, normalizedJID)
+						}
 					}
-				} else if strValue == "" {
+
+				case []interface{}:
+					if len(v) == 0 {
+						c.JSON(http.StatusBadRequest, gin.H{
+							"error": fmt.Sprintf("%s is required and cannot be empty", fieldName),
+						})
+						c.Abort()
+						return
+					}
+
+					for i, item := range v {
+						strItem, ok := item.(string)
+						if !ok || strings.TrimSpace(strItem) == "" {
+							c.JSON(http.StatusBadRequest, gin.H{
+								"error": fmt.Sprintf("%s[%d] cannot be empty", fieldName, i),
+							})
+							c.Abort()
+							return
+						}
+
+						if !strings.HasSuffix(strItem, "@lid") {
+							normalizedJID, err := utils.CreateJID(strItem)
+							if err != nil {
+								c.JSON(http.StatusBadRequest, gin.H{
+									"error": fmt.Sprintf("Invalid %s[%d] format: %s", fieldName, i, err.Error()),
+								})
+								c.Abort()
+								return
+							}
+
+							if normalizedJID != strItem {
+								v[i] = normalizedJID
+								modified = true
+								logger.LogDebug("Normalized %s[%d] from %s to %s", fieldName, i, strItem, normalizedJID)
+							}
+						}
+					}
+
+				case map[string]interface{}:
+					userVal, _ := v["user"].(string)
+					if userVal == "" {
+						userVal, _ = v["User"].(string)
+					}
+					if strings.TrimSpace(userVal) == "" {
+						c.JSON(http.StatusBadRequest, gin.H{
+							"error": fmt.Sprintf("%s is required and cannot be empty", fieldName),
+						})
+						c.Abort()
+						return
+					}
+
+				default:
 					c.JSON(http.StatusBadRequest, gin.H{
 						"error": fmt.Sprintf("%s is required and cannot be empty", fieldName),
 					})
