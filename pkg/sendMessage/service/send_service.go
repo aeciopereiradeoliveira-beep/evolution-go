@@ -2522,7 +2522,7 @@ func (s *sendService) getGroupExpirationTimer(instanceId string, recipient types
 	}
 	s.groupExpCache[cacheKey] = groupExpirationCacheEntry{
 		timer:     timer,
-		expiresAt: time.Now().Add(30 * time.Minute),
+		expiresAt: time.Now().Add(24 * time.Hour),
 	}
 	s.groupExpCacheMu.Unlock()
 
