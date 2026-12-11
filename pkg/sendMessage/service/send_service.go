@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chai2010/webp"
@@ -52,11 +53,18 @@ type SendService interface {
 	SendStatusMediaFile(data *StatusMediaStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error)
 }
 
+type groupExpirationCacheEntry struct {
+	timer     uint32
+	expiresAt time.Time
+}
+
 type sendService struct {
-	clientPointer    map[string]*whatsmeow.Client
-	whatsmeowService whatsmeow_service.WhatsmeowService
-	config           *config.Config
-	loggerWrapper    *logger_wrapper.LoggerManager
+	clientPointer        map[string]*whatsmeow.Client
+	whatsmeowService     whatsmeow_service.WhatsmeowService
+	config               *config.Config
+	loggerWrapper        *logger_wrapper.LoggerManager
+	groupExpCacheMu      sync.RWMutex
+	groupExpCache        map[string]groupExpirationCacheEntry
 }
 
 type SendDataStruct struct {
@@ -70,6 +78,7 @@ type SendDataStruct struct {
 	MediaHandle     string
 	AdditionalNodes *[]waBinary.Node
 	ForwardingScore *uint32
+	Expiration      *uint32
 }
 
 type QuotedStruct struct {
@@ -87,6 +96,7 @@ type TextStruct struct {
 	FormatJid       *bool        `json:"formatJid,omitempty"`
 	Quoted          QuotedStruct `json:"quoted"`
 	ForwardingScore *uint32      `json:"forwardingScore,omitempty"`
+	Expiration      *uint32      `json:"expiration,omitempty"`
 }
 
 type LinkStruct struct {
@@ -102,6 +112,7 @@ type LinkStruct struct {
 	MentionAll   bool         `json:"mentionAll"`
 	FormatJid    *bool        `json:"formatJid,omitempty"`
 	Quoted       QuotedStruct `json:"quoted"`
+	Expiration   *uint32      `json:"expiration,omitempty"`
 }
 
 type MediaStruct struct {
@@ -117,6 +128,7 @@ type MediaStruct struct {
 	FormatJid       *bool        `json:"formatJid,omitempty"`
 	Quoted          QuotedStruct `json:"quoted"`
 	ForwardingScore *uint32      `json:"forwardingScore,omitempty"`
+	Expiration      *uint32      `json:"expiration,omitempty"`
 }
 
 type PollStruct struct {
@@ -130,6 +142,7 @@ type PollStruct struct {
 	MentionAll   bool         `json:"mentionAll"`
 	FormatJid    *bool        `json:"formatJid,omitempty"`
 	Quoted       QuotedStruct `json:"quoted"`
+	Expiration   *uint32      `json:"expiration,omitempty"`
 }
 
 type StickerStruct struct {
@@ -632,6 +645,7 @@ func (s *sendService) sendTextWithRetry(data *TextStruct, instance *instance_mod
 			MentionedJID:    data.MentionedJID,
 			FormatJid:       data.FormatJid,
 			ForwardingScore: data.ForwardingScore,
+			Expiration:      data.Expiration,
 		})
 
 		if err != nil {
@@ -809,6 +823,7 @@ func (s *sendService) sendLinkWithRetry(data *LinkStruct, instance *instance_mod
 			MentionAll:   data.MentionAll,
 			MentionedJID: data.MentionedJID,
 			FormatJid:    data.FormatJid,
+			Expiration:   data.Expiration,
 		})
 
 		if err != nil {
@@ -1236,6 +1251,7 @@ func (s *sendService) sendMediaFileWithRetry(data *MediaStruct, fileData []byte,
 			FormatJid:       data.FormatJid,
 			MediaHandle:     uploaded.Handle,
 			ForwardingScore: data.ForwardingScore,
+			Expiration:      data.Expiration,
 		})
 
 		if err != nil {
@@ -1554,6 +1570,7 @@ func (s *sendService) sendMediaUrlWithRetry(data *MediaStruct, instance *instanc
 			FormatJid:       data.FormatJid,
 			MediaHandle:     uploaded.Handle,
 			ForwardingScore: data.ForwardingScore,
+			Expiration:      data.Expiration,
 		})
 
 		if err != nil {
@@ -1607,6 +1624,7 @@ func (s *sendService) sendPollWithRetry(data *PollStruct, instance *instance_mod
 			MentionAll:   data.MentionAll,
 			MentionedJID: data.MentionedJID,
 			FormatJid:    data.FormatJid,
+			Expiration:   data.Expiration,
 		})
 
 		if err != nil {
@@ -2474,6 +2492,164 @@ func (s *sendService) SendList(data *ListStruct, instance *instance_model.Instan
 	return message, nil
 }
 
+func (s *sendService) getGroupExpirationTimer(instanceId string, recipient types.JID) uint32 {
+	cacheKey := recipient.String()
+
+	s.groupExpCacheMu.RLock()
+	if s.groupExpCache != nil {
+		if entry, ok := s.groupExpCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			s.groupExpCacheMu.RUnlock()
+			return entry.timer
+		}
+	}
+	s.groupExpCacheMu.RUnlock()
+
+	client := s.clientPointer[instanceId]
+	if client == nil {
+		return 0
+	}
+
+	groupInfo, err := client.GetGroupInfo(context.Background(), recipient)
+	if err != nil {
+		s.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] Could not fetch disappearing timer for group %s: %v", instanceId, cacheKey, err)
+		return 0
+	}
+
+	timer := groupInfo.DisappearingTimer
+	s.groupExpCacheMu.Lock()
+	if s.groupExpCache == nil {
+		s.groupExpCache = make(map[string]groupExpirationCacheEntry)
+	}
+	s.groupExpCache[cacheKey] = groupExpirationCacheEntry{
+		timer:     timer,
+		expiresAt: time.Now().Add(30 * time.Minute),
+	}
+	s.groupExpCacheMu.Unlock()
+
+	return timer
+}
+
+func applyExpirationToMessage(msg *waE2E.Message, messageType string, expiration uint32) {
+	if msg == nil || expiration == 0 {
+		return
+	}
+	exp := proto.Uint32(expiration)
+
+	switch messageType {
+	case "ExtendedTextMessage":
+		if msg.ExtendedTextMessage != nil {
+			if msg.ExtendedTextMessage.ContextInfo == nil {
+				msg.ExtendedTextMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.ExtendedTextMessage.ContextInfo.Expiration = exp
+		}
+	case "ImageMessage":
+		if msg.ImageMessage != nil {
+			if msg.ImageMessage.ContextInfo == nil {
+				msg.ImageMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.ImageMessage.ContextInfo.Expiration = exp
+		}
+	case "VideoMessage":
+		if msg.VideoMessage != nil {
+			if msg.VideoMessage.ContextInfo == nil {
+				msg.VideoMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.VideoMessage.ContextInfo.Expiration = exp
+		}
+	case "PtvMessage":
+		if msg.PtvMessage != nil {
+			if msg.PtvMessage.ContextInfo == nil {
+				msg.PtvMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.PtvMessage.ContextInfo.Expiration = exp
+		}
+	case "AudioMessage":
+		if msg.AudioMessage != nil {
+			if msg.AudioMessage.ContextInfo == nil {
+				msg.AudioMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.AudioMessage.ContextInfo.Expiration = exp
+		}
+	case "DocumentMessage":
+		if msg.DocumentMessage != nil {
+			if msg.DocumentMessage.ContextInfo == nil {
+				msg.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.DocumentMessage.ContextInfo.Expiration = exp
+		} else if msg.DocumentWithCaptionMessage != nil && msg.DocumentWithCaptionMessage.Message != nil && msg.DocumentWithCaptionMessage.Message.DocumentMessage != nil {
+			if msg.DocumentWithCaptionMessage.Message.DocumentMessage.ContextInfo == nil {
+				msg.DocumentWithCaptionMessage.Message.DocumentMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.DocumentWithCaptionMessage.Message.DocumentMessage.ContextInfo.Expiration = exp
+		}
+	case "PollCreationMessage":
+		if msg.PollCreationMessage != nil {
+			if msg.PollCreationMessage.ContextInfo == nil {
+				msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.PollCreationMessage.ContextInfo.Expiration = exp
+		}
+	case "StickerMessage":
+		if msg.StickerMessage != nil {
+			if msg.StickerMessage.ContextInfo == nil {
+				msg.StickerMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.StickerMessage.ContextInfo.Expiration = exp
+		}
+	case "LocationMessage":
+		if msg.LocationMessage != nil {
+			if msg.LocationMessage.ContextInfo == nil {
+				msg.LocationMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.LocationMessage.ContextInfo.Expiration = exp
+		}
+	case "ContactMessage":
+		if msg.ContactMessage != nil {
+			if msg.ContactMessage.ContextInfo == nil {
+				msg.ContactMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.ContactMessage.ContextInfo.Expiration = exp
+		}
+	case "InteractiveMessage":
+		if msg.InteractiveMessage != nil {
+			if msg.InteractiveMessage.ContextInfo == nil {
+				msg.InteractiveMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.InteractiveMessage.ContextInfo.Expiration = exp
+		} else if msg.DocumentWithCaptionMessage != nil && msg.DocumentWithCaptionMessage.Message != nil && msg.DocumentWithCaptionMessage.Message.InteractiveMessage != nil {
+			if msg.DocumentWithCaptionMessage.Message.InteractiveMessage.ContextInfo == nil {
+				msg.DocumentWithCaptionMessage.Message.InteractiveMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.DocumentWithCaptionMessage.Message.InteractiveMessage.ContextInfo.Expiration = exp
+		}
+	case "ListMessage":
+		if msg.ListMessage != nil {
+			if msg.ListMessage.ContextInfo == nil {
+				msg.ListMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.ListMessage.ContextInfo.Expiration = exp
+		} else if msg.DocumentWithCaptionMessage != nil && msg.DocumentWithCaptionMessage.Message != nil && msg.DocumentWithCaptionMessage.Message.ListMessage != nil {
+			if msg.DocumentWithCaptionMessage.Message.ListMessage.ContextInfo == nil {
+				msg.DocumentWithCaptionMessage.Message.ListMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.DocumentWithCaptionMessage.Message.ListMessage.ContextInfo.Expiration = exp
+		}
+	case "ButtonsMessage":
+		if msg.ButtonsMessage != nil {
+			if msg.ButtonsMessage.ContextInfo == nil {
+				msg.ButtonsMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.ButtonsMessage.ContextInfo.Expiration = exp
+		} else if msg.DocumentWithCaptionMessage != nil && msg.DocumentWithCaptionMessage.Message != nil && msg.DocumentWithCaptionMessage.Message.ButtonsMessage != nil {
+			if msg.DocumentWithCaptionMessage.Message.ButtonsMessage.ContextInfo == nil {
+				msg.DocumentWithCaptionMessage.Message.ButtonsMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+			msg.DocumentWithCaptionMessage.Message.ButtonsMessage.ContextInfo.Expiration = exp
+		}
+	}
+}
+
 func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.Message, messageType string, data *SendDataStruct) (*MessageSendStruct, error) {
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] SendMessage called for number: %s, type: %s", instance.Id, data.Number, messageType)
 
@@ -2876,6 +3052,19 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 				}
 				msg.ContactMessage.ContextInfo.MentionedJID = data.MentionedJID
 			}
+		}
+	}
+
+	// Aplicar mensagens temporárias (expiration) automaticamente em grupos ou via override no JSON
+	if !isNewsletter {
+		var expirationTimer uint32
+		if data.Expiration != nil && *data.Expiration > 0 {
+			expirationTimer = *data.Expiration
+		} else if isGroup {
+			expirationTimer = s.getGroupExpirationTimer(instance.Id, recipient)
+		}
+		if expirationTimer > 0 {
+			applyExpirationToMessage(msg, messageType, expirationTimer)
 		}
 	}
 
@@ -3509,5 +3698,6 @@ func NewSendService(
 		whatsmeowService: whatsmeowService,
 		config:           config,
 		loggerWrapper:    loggerWrapper,
+		groupExpCache:    make(map[string]groupExpirationCacheEntry),
 	}
 }
