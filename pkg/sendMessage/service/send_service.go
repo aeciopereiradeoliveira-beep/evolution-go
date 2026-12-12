@@ -1614,13 +1614,42 @@ func (s *sendService) sendPollWithRetry(data *PollStruct, instance *instance_mod
 			continue
 		}
 
-		msg := client.BuildPollCreation(data.Question, data.Options, data.MaxAnswer)
+		isNewsletter := strings.Contains(data.Number, "@newsletter")
+		var msg *waE2E.Message
+		messageType := "PollCreationMessage"
+		delay := data.Delay
 
-		message, err := s.SendMessage(instance, msg, "PollCreationMessage", &SendDataStruct{
+		if isNewsletter {
+			options := make([]*waE2E.PollCreationMessage_Option, len(data.Options))
+			for i, opt := range data.Options {
+				options[i] = &waE2E.PollCreationMessage_Option{
+					OptionName: proto.String(opt),
+				}
+			}
+
+			selectableCount := uint32(0)
+			if data.MaxAnswer > 0 {
+				selectableCount = uint32(data.MaxAnswer)
+			}
+
+			msg = &waE2E.Message{
+				PollCreationMessageV3: &waE2E.PollCreationMessage{
+					Name:                   proto.String(data.Question),
+					Options:                options,
+					SelectableOptionsCount: proto.Uint32(selectableCount),
+				},
+			}
+			messageType = "PollCreationMessageV3"
+			delay = 0
+		} else {
+			msg = client.BuildPollCreation(data.Question, data.Options, data.MaxAnswer)
+		}
+
+		message, err := s.SendMessage(instance, msg, messageType, &SendDataStruct{
 			Id:           data.Id,
 			Number:       data.Number,
 			Quoted:       data.Quoted,
-			Delay:        data.Delay,
+			Delay:        delay,
 			MentionAll:   data.MentionAll,
 			MentionedJID: data.MentionedJID,
 			FormatJid:    data.FormatJid,
@@ -2741,11 +2770,15 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 			}
 			isMedia = true
 		case "PollCreationMessage":
-			msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{
-				StanzaID:      proto.String(data.Quoted.MessageID),
-				Participant:   proto.String(data.Quoted.Participant),
-				QuotedMessage: &waE2E.Message{Conversation: proto.String("")},
+			if msg.PollCreationMessage != nil {
+				msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{
+					StanzaID:      proto.String(data.Quoted.MessageID),
+					Participant:   proto.String(data.Quoted.Participant),
+					QuotedMessage: &waE2E.Message{Conversation: proto.String("")},
+				}
 			}
+		case "PollCreationMessageV3":
+			// Canais (@newsletter) não usam ContextInfo em enquetes
 		case "StickerMessage":
 			msg.StickerMessage.ContextInfo = &waE2E.ContextInfo{
 				StanzaID:      proto.String(data.Quoted.MessageID),
@@ -2840,7 +2873,11 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 			}
 			isMedia = true
 		case "PollCreationMessage":
-			msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{}
+			if msg.PollCreationMessage != nil {
+				msg.PollCreationMessage.ContextInfo = &waE2E.ContextInfo{}
+			}
+		case "PollCreationMessageV3":
+			// Canais (@newsletter) não usam ContextInfo em enquetes
 		case "StickerMessage":
 			msg.StickerMessage.ContextInfo = &waE2E.ContextInfo{}
 		case "LocationMessage":
