@@ -14,6 +14,17 @@ RUN go mod download
 # Copiar o restante do código
 COPY . .
 
+# Amplia o cache de retry do whatsmeow de 256 para 4096 mensagens por instância
+RUN WDIR=$(go list -m -f '{{.Dir}}' go.mau.fi/whatsmeow) && \
+    cp -r "$WDIR" /tmp/whatsmeow-patched && \
+    chmod -R u+w /tmp/whatsmeow-patched && \
+    for f in $(grep -rl "recentMessagesSize" /tmp/whatsmeow-patched); do \
+      sed -i -E 's/(recentMessagesSize[[:space:]]*=[[:space:]]*)256([^0-9]|$)/\14096\2/g' "$f"; \
+    done && \
+    grep -rn "recentMessagesSize" /tmp/whatsmeow-patched && \
+    grep -rn "recentMessagesSize" /tmp/whatsmeow-patched | grep -q "4096" && \
+    go mod edit -replace go.mau.fi/whatsmeow=/tmp/whatsmeow-patched
+
 ARG VERSION=dev
 RUN CGO_ENABLED=1 go build -ldflags "-X main.version=${VERSION}" -o server ./cmd/evolution-go
 
