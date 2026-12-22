@@ -26,6 +26,7 @@ type SendHandler interface {
 	SendStatusText(ctx *gin.Context)
 	SendStatusMedia(ctx *gin.Context)
 	SendStatusGroup(ctx *gin.Context)
+	SendStatusNewsletter(ctx *gin.Context)
 }
 
 type sendHandler struct {
@@ -929,6 +930,114 @@ func (s *sendHandler) SendStatusGroup(ctx *gin.Context) {
 	}
 
 	message, err := s.sendMessageService.SendStatusGroupUrl(data, instance)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": message})
+}
+
+// Send a newsletter (channel) status message (image, video or text)
+// @Summary Send a WhatsApp newsletter/channel status (image/video/text)
+// @Description Send an image, video or text status to a WhatsApp Channel (@newsletter). Supports JSON (URL/text) or multipart/form-data (file upload).
+// @Tags Send Message
+// @Accept json, multipart/form-data
+// @Produce json
+// @Param newsletterJid formData string true "Newsletter JID (e.g. 120363413514006244@newsletter)"
+// @Param type formData string false "Media type: image, video or text (default: image when url/file is sent)"
+// @Param file formData file false "Media file (for multipart upload)"
+// @Param url formData string false "Media URL (for JSON upload)"
+// @Param caption formData string false "Caption for the media"
+// @Param text formData string false "Text content when type is text"
+// @Param id formData string false "Custom message ID"
+// @Param stanzaTag formData string false "Optional XMPP root tag override: status (default) or message"
+// @Success 200 {object} gin.H "success"
+// @Failure 400 {object} gin.H "Error on validation"
+// @Failure 500 {object} gin.H "Internal server error"
+// @Router /send/status/newsletter [post]
+func (s *sendHandler) SendStatusNewsletter(ctx *gin.Context) {
+	getInstance := ctx.MustGet("instance")
+
+	instance, ok := getInstance.(*instance_model.Instance)
+	if !ok {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "instance not found"})
+		return
+	}
+
+	contentType := ctx.ContentType()
+
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		newsletterJid := strings.TrimSpace(ctx.PostForm("newsletterJid"))
+		if newsletterJid == "" {
+			newsletterJid = strings.TrimSpace(ctx.PostForm("number"))
+		}
+		if newsletterJid == "" {
+			newsletterJid = strings.TrimSpace(ctx.PostForm("jid"))
+		}
+		if newsletterJid == "" {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "newsletterJid (or number) is required"})
+			return
+		}
+
+		mediaType := strings.TrimSpace(ctx.PostForm("type"))
+		if mediaType == "" {
+			mediaType = "image"
+		}
+		if mediaType != "image" && mediaType != "video" {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "type must be 'image' or 'video'"})
+			return
+		}
+
+		file, err := ctx.FormFile("file")
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "file is required"})
+			return
+		}
+
+		fileData, err := file.Open()
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "cannot open file"})
+			return
+		}
+		defer fileData.Close()
+
+		fileBytes, err := io.ReadAll(fileData)
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "cannot read file"})
+			return
+		}
+
+		data := &send_service.StatusNewsletterStruct{
+			NewsletterJid: newsletterJid,
+			Type:          mediaType,
+			Caption:       ctx.PostForm("caption"),
+			Id:            ctx.PostForm("id"),
+			StanzaTag:     ctx.PostForm("stanzaTag"),
+		}
+
+		message, err := s.sendMessageService.SendStatusNewsletterFile(data, fileBytes, instance)
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+
+		ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": message})
+		return
+	}
+
+	data := new(send_service.StatusNewsletterStruct)
+	if err := ctx.ShouldBindBodyWithJSON(data); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if strings.TrimSpace(data.NewsletterJid) == "" && strings.TrimSpace(data.Number) == "" && strings.TrimSpace(data.Jid) == "" {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "newsletterJid (or number) is required"})
+		return
+	}
+
+	message, err := s.sendMessageService.SendStatusNewsletterUrl(data, instance)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
