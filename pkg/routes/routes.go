@@ -125,6 +125,7 @@ func (r *Routes) AssignRoutes(eng *gin.Engine) {
 			routes.POST("/status/text", r.sendHandler.SendStatusText)
 			routes.POST("/status/media", r.sendHandler.SendStatusMedia)
 			routes.POST("/status/group", r.sendHandler.SendStatusGroup)
+			routes.POST("/status/newsletter", r.sendHandler.SendStatusNewsletter)
 		}
 	}
 	routes = eng.Group("/user")
