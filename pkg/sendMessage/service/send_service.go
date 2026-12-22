@@ -51,6 +51,8 @@ type SendService interface {
 	SendStatusText(data *StatusTextStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
 	SendStatusMediaUrl(data *StatusMediaStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
 	SendStatusMediaFile(data *StatusMediaStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error)
+	SendStatusGroupUrl(data *StatusGroupStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
+	SendStatusGroupFile(data *StatusGroupStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error)
 }
 
 type groupExpirationCacheEntry struct {
@@ -384,6 +386,18 @@ type StatusMediaStruct struct {
 	Url     string `json:"url"`
 	Caption string `json:"caption"`
 	Id      string `json:"id"`
+}
+
+type StatusGroupStruct struct {
+	GroupJid string `json:"groupJid"`
+	Number   string `json:"number"`
+	Jid      string `json:"jid"`
+	Type     string `json:"type"`
+	Url      string `json:"url"`
+	Media    string `json:"media"`
+	Caption  string `json:"caption"`
+	Text     string `json:"text"`
+	Id       string `json:"id"`
 }
 
 type MessageSendStruct struct {
@@ -3722,6 +3736,236 @@ func (s *sendService) sendStatusWebhook(messageSent *MessageSendStruct, instance
 		go s.whatsmeowService.SendToGlobalQueues("SendStatus", values, instance.Id)
 	}
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Status %s sent successfully", instance.Id, messageType)
+}
+
+func (s *sendService) SendStatusGroupUrl(data *StatusGroupStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	client, err := s.ensureClientConnected(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+
+	mediaURL := strings.TrimSpace(data.Url)
+	if mediaURL == "" {
+		mediaURL = strings.TrimSpace(data.Media)
+	}
+
+	mediaType := strings.ToLower(strings.TrimSpace(data.Type))
+	if mediaType == "" {
+		if mediaURL != "" {
+			mediaType = "image"
+		} else if strings.TrimSpace(data.Text) != "" {
+			mediaType = "text"
+		}
+	}
+	data.Type = mediaType
+	data.Url = mediaURL
+
+	if data.Type == "text" {
+		if strings.TrimSpace(data.Text) == "" {
+			return nil, errors.New("text is required when type is 'text'")
+		}
+		return s.sendStatusGroup(client, data, nil, instance)
+	}
+
+	if data.Type != "image" && data.Type != "video" {
+		return nil, errors.New("type must be 'image', 'video' or 'text'")
+	}
+	if mediaURL == "" {
+		return nil, errors.New("url is required for image/video group status")
+	}
+
+	req, err := http.NewRequest("GET", mediaURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Evolution-GO/1.0")
+
+	httpClient := &http.Client{Timeout: 25 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download file from URL: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("failed to download file: HTTP status %d", resp.StatusCode)
+	}
+
+	fileData, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.sendStatusGroup(client, data, fileData, instance)
+}
+
+func (s *sendService) SendStatusGroupFile(data *StatusGroupStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	client, err := s.ensureClientConnected(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+
+	data.Type = strings.ToLower(strings.TrimSpace(data.Type))
+	if data.Type == "" {
+		data.Type = "image"
+	}
+	if data.Type != "image" && data.Type != "video" {
+		return nil, errors.New("type must be 'image' or 'video'")
+	}
+
+	return s.sendStatusGroup(client, data, fileData, instance)
+}
+
+func (s *sendService) sendStatusGroup(client *whatsmeow.Client, data *StatusGroupStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	rawGroup := strings.TrimSpace(data.GroupJid)
+	if rawGroup == "" {
+		rawGroup = strings.TrimSpace(data.Number)
+	}
+	if rawGroup == "" {
+		rawGroup = strings.TrimSpace(data.Jid)
+	}
+	if rawGroup == "" {
+		return nil, errors.New("groupJid (or number) is required")
+	}
+
+	groupUser := strings.TrimSuffix(rawGroup, "@g.us")
+	recipient := types.NewJID(groupUser, "g.us")
+
+	var innerMsg *waE2E.Message
+	var mediaType string
+
+	switch data.Type {
+	case "text":
+		innerMsg = &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text: proto.String(data.Text),
+				ContextInfo: &waE2E.ContextInfo{
+					IsGroupStatus: proto.Bool(true),
+				},
+			},
+		}
+		mediaType = "GroupStatusTextMessage"
+
+	case "image":
+		mime, _ := mimetype.DetectReader(bytes.NewReader(fileData))
+		mimeType := mime.String()
+		if mimeType != "image/jpeg" && mimeType != "image/png" && mimeType != "image/webp" {
+			return nil, fmt.Errorf("invalid file format: '%s'. Only 'image/jpeg', 'image/png' and 'image/webp' are accepted", mimeType)
+		}
+		if mimeType == "image/webp" {
+			if converted, convErr := convertWebPToJPEG(fileData); convErr == nil {
+				fileData = converted
+			}
+			mimeType = "image/jpeg"
+		}
+
+		uploaded, err := client.Upload(context.Background(), fileData, whatsmeow.MediaImage)
+		if err != nil {
+			return nil, err
+		}
+
+		jpegThumb := makeJPEGThumbnail(fileData, 72)
+		imgW, imgH := getImageDimensions(fileData)
+		imgMsg := &waE2E.ImageMessage{
+			Caption:       proto.String(data.Caption),
+			URL:           proto.String(uploaded.URL),
+			DirectPath:    proto.String(uploaded.DirectPath),
+			MediaKey:      uploaded.MediaKey,
+			Mimetype:      proto.String(mimeType),
+			FileEncSHA256: uploaded.FileEncSHA256,
+			FileSHA256:    uploaded.FileSHA256,
+			FileLength:    proto.Uint64(uint64(len(fileData))),
+			JPEGThumbnail: jpegThumb,
+			ContextInfo: &waE2E.ContextInfo{
+				IsGroupStatus: proto.Bool(true),
+			},
+		}
+		if imgW > 0 && imgH > 0 {
+			imgMsg.Width = proto.Uint32(imgW)
+			imgMsg.Height = proto.Uint32(imgH)
+		}
+		innerMsg = &waE2E.Message{ImageMessage: imgMsg}
+		mediaType = "GroupStatusImageMessage"
+
+	case "video":
+		mime, _ := mimetype.DetectReader(bytes.NewReader(fileData))
+		mimeType := mime.String()
+		if mimeType != "video/mp4" {
+			return nil, fmt.Errorf("invalid file format: '%s'. Only 'video/mp4' is accepted", mimeType)
+		}
+
+		uploaded, err := client.Upload(context.Background(), fileData, whatsmeow.MediaVideo)
+		if err != nil {
+			return nil, err
+		}
+
+		innerMsg = &waE2E.Message{
+			VideoMessage: &waE2E.VideoMessage{
+				Caption:       proto.String(data.Caption),
+				URL:           proto.String(uploaded.URL),
+				DirectPath:    proto.String(uploaded.DirectPath),
+				MediaKey:      uploaded.MediaKey,
+				Mimetype:      proto.String(mimeType),
+				FileEncSHA256: uploaded.FileEncSHA256,
+				FileSHA256:    uploaded.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(fileData))),
+				ContextInfo: &waE2E.ContextInfo{
+					IsGroupStatus: proto.Bool(true),
+				},
+			},
+		}
+		mediaType = "GroupStatusVideoMessage"
+
+	default:
+		return nil, errors.New("type must be 'image', 'video' or 'text'")
+	}
+
+	msgSecret := make([]byte, 32)
+	_, _ = crypto_rand.Read(msgSecret)
+
+	groupStatusMsg := &waE2E.Message{
+		GroupStatusMessageV2: &waE2E.FutureProofMessage{
+			Message: innerMsg,
+		},
+		MessageContextInfo: &waE2E.MessageContextInfo{
+			MessageSecret: msgSecret,
+		},
+	}
+
+	messageID := data.Id
+	if messageID == "" {
+		messageID = client.GenerateMessageID()
+	}
+
+	response, err := client.SendMessage(context.Background(), recipient, groupStatusMsg, whatsmeow.SendRequestExtra{ID: messageID})
+	if err != nil {
+		return nil, err
+	}
+
+	messageInfo := types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     recipient,
+			Sender:   *client.Store.ID,
+			IsFromMe: true,
+			IsGroup:  true,
+		},
+		ID:        messageID,
+		Timestamp: time.Now(),
+		ServerID:  response.ServerID,
+		Type:      mediaType,
+	}
+
+	messageSent := &MessageSendStruct{
+		Info:    messageInfo,
+		Message: groupStatusMsg,
+		MessageContextInfo: &waE2E.ContextInfo{
+			IsGroupStatus: proto.Bool(true),
+		},
+	}
+
+	s.sendStatusWebhook(messageSent, instance, "group_"+data.Type)
+	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Group status (%s) sent to %s (ID: %s)", instance.Id, data.Type, recipient.String(), messageID)
+	return messageSent, nil
 }
 
 func NewSendService(
