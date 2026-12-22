@@ -25,6 +25,7 @@ type SendHandler interface {
 	SendCarousel(ctx *gin.Context)
 	SendStatusText(ctx *gin.Context)
 	SendStatusMedia(ctx *gin.Context)
+	SendStatusGroup(ctx *gin.Context)
 }
 
 type sendHandler struct {
@@ -822,6 +823,112 @@ func (s *sendHandler) SendStatusMedia(ctx *gin.Context) {
 	}
 
 	message, err := s.sendMessageService.SendStatusMediaUrl(data, instance)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": message})
+}
+
+// Send a group status message (image, video or text)
+// @Summary Send a WhatsApp group status (image/video/text)
+// @Description Send an image, video or text status to a WhatsApp group (@g.us) using groupStatusMessageV2. Supports JSON (URL/text) or multipart/form-data (file upload).
+// @Tags Send Message
+// @Accept json, multipart/form-data
+// @Produce json
+// @Param groupJid formData string true "Group JID (e.g. 120363422779440178@g.us)"
+// @Param type formData string false "Media type: image, video or text (default: image when url/file is sent)"
+// @Param file formData file false "Media file (for multipart upload)"
+// @Param url formData string false "Media URL (for JSON upload)"
+// @Param caption formData string false "Caption for the media"
+// @Param text formData string false "Text content when type is text"
+// @Param id formData string false "Custom message ID"
+// @Success 200 {object} gin.H "success"
+// @Failure 400 {object} gin.H "Error on validation"
+// @Failure 500 {object} gin.H "Internal server error"
+// @Router /send/status/group [post]
+func (s *sendHandler) SendStatusGroup(ctx *gin.Context) {
+	getInstance := ctx.MustGet("instance")
+
+	instance, ok := getInstance.(*instance_model.Instance)
+	if !ok {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "instance not found"})
+		return
+	}
+
+	contentType := ctx.ContentType()
+
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		groupJid := strings.TrimSpace(ctx.PostForm("groupJid"))
+		if groupJid == "" {
+			groupJid = strings.TrimSpace(ctx.PostForm("number"))
+		}
+		if groupJid == "" {
+			groupJid = strings.TrimSpace(ctx.PostForm("jid"))
+		}
+		if groupJid == "" {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "groupJid (or number) is required"})
+			return
+		}
+
+		mediaType := strings.TrimSpace(ctx.PostForm("type"))
+		if mediaType == "" {
+			mediaType = "image"
+		}
+		if mediaType != "image" && mediaType != "video" {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "type must be 'image' or 'video'"})
+			return
+		}
+
+		file, err := ctx.FormFile("file")
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "file is required"})
+			return
+		}
+
+		fileData, err := file.Open()
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "cannot open file"})
+			return
+		}
+		defer fileData.Close()
+
+		fileBytes, err := io.ReadAll(fileData)
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "cannot read file"})
+			return
+		}
+
+		data := &send_service.StatusGroupStruct{
+			GroupJid: groupJid,
+			Type:     mediaType,
+			Caption:  ctx.PostForm("caption"),
+			Id:       ctx.PostForm("id"),
+		}
+
+		message, err := s.sendMessageService.SendStatusGroupFile(data, fileBytes, instance)
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+
+		ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": message})
+		return
+	}
+
+	data := new(send_service.StatusGroupStruct)
+	if err := ctx.ShouldBindBodyWithJSON(data); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if strings.TrimSpace(data.GroupJid) == "" && strings.TrimSpace(data.Number) == "" && strings.TrimSpace(data.Jid) == "" {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "groupJid (or number) is required"})
+		return
+	}
+
+	message, err := s.sendMessageService.SendStatusGroupUrl(data, instance)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
