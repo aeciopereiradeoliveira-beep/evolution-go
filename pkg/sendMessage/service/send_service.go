@@ -31,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waStatusAttributions"
 	"go.mau.fi/whatsmeow/types"
 	"golang.org/x/net/html"
 	"google.golang.org/protobuf/proto"
@@ -53,6 +54,8 @@ type SendService interface {
 	SendStatusMediaFile(data *StatusMediaStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error)
 	SendStatusGroupUrl(data *StatusGroupStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
 	SendStatusGroupFile(data *StatusGroupStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error)
+	SendStatusNewsletterUrl(data *StatusNewsletterStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
+	SendStatusNewsletterFile(data *StatusNewsletterStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error)
 }
 
 type groupExpirationCacheEntry struct {
@@ -398,6 +401,19 @@ type StatusGroupStruct struct {
 	Caption  string `json:"caption"`
 	Text     string `json:"text"`
 	Id       string `json:"id"`
+}
+
+type StatusNewsletterStruct struct {
+	NewsletterJid string `json:"newsletterJid"`
+	Number        string `json:"number"`
+	Jid           string `json:"jid"`
+	Type          string `json:"type"`
+	Url           string `json:"url"`
+	Media         string `json:"media"`
+	Caption       string `json:"caption"`
+	Text          string `json:"text"`
+	Id            string `json:"id"`
+	StanzaTag     string `json:"stanzaTag"`
 }
 
 type MessageSendStruct struct {
@@ -3965,6 +3981,302 @@ func (s *sendService) sendStatusGroup(client *whatsmeow.Client, data *StatusGrou
 
 	s.sendStatusWebhook(messageSent, instance, "group_"+data.Type)
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Group status (%s) sent to %s (ID: %s)", instance.Id, data.Type, recipient.String(), messageID)
+	return messageSent, nil
+}
+
+func (s *sendService) SendStatusNewsletterUrl(data *StatusNewsletterStruct, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	client, err := s.ensureClientConnected(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+
+	mediaURL := strings.TrimSpace(data.Url)
+	if mediaURL == "" {
+		mediaURL = strings.TrimSpace(data.Media)
+	}
+
+	mediaType := strings.ToLower(strings.TrimSpace(data.Type))
+	if mediaType == "" {
+		if mediaURL != "" {
+			mediaType = "image"
+		} else if strings.TrimSpace(data.Text) != "" {
+			mediaType = "text"
+		}
+	}
+	data.Type = mediaType
+	data.Url = mediaURL
+
+	if data.Type == "text" {
+		if strings.TrimSpace(data.Text) == "" {
+			return nil, errors.New("text is required when type is 'text'")
+		}
+		return s.sendStatusNewsletter(client, data, nil, instance)
+	}
+
+	if data.Type != "image" && data.Type != "video" {
+		return nil, errors.New("type must be 'image', 'video' or 'text'")
+	}
+	if mediaURL == "" {
+		return nil, errors.New("url is required for image/video newsletter status")
+	}
+
+	req, err := http.NewRequest("GET", mediaURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Evolution-GO/1.0")
+
+	httpClient := &http.Client{Timeout: 25 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download file from URL: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("failed to download file: HTTP status %d", resp.StatusCode)
+	}
+
+	fileData, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.sendStatusNewsletter(client, data, fileData, instance)
+}
+
+func (s *sendService) SendStatusNewsletterFile(data *StatusNewsletterStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	client, err := s.ensureClientConnected(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+
+	data.Type = strings.ToLower(strings.TrimSpace(data.Type))
+	if data.Type == "" {
+		data.Type = "image"
+	}
+	if data.Type != "image" && data.Type != "video" {
+		return nil, errors.New("type must be 'image' or 'video'")
+	}
+
+	return s.sendStatusNewsletter(client, data, fileData, instance)
+}
+
+func (s *sendService) sendStatusNewsletter(client *whatsmeow.Client, data *StatusNewsletterStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error) {
+	rawNewsletter := strings.TrimSpace(data.NewsletterJid)
+	if rawNewsletter == "" {
+		rawNewsletter = strings.TrimSpace(data.Number)
+	}
+	if rawNewsletter == "" {
+		rawNewsletter = strings.TrimSpace(data.Jid)
+	}
+	if rawNewsletter == "" {
+		return nil, errors.New("newsletterJid (or number) is required")
+	}
+
+	newsletterUser := strings.TrimSuffix(rawNewsletter, "@newsletter")
+	recipient := types.NewJID(newsletterUser, "newsletter")
+
+	newsletterStatusCtx := &waE2E.ContextInfo{
+		ForwardingScore: proto.Uint32(0),
+		PairedMediaType: waE2E.ContextInfo_NOT_PAIRED_MEDIA.Enum(),
+		FeatureEligibilities: &waE2E.ContextInfo_FeatureEligibilities{
+			CanBeReshared:        proto.Bool(true),
+			CanReceiveMultiReact: proto.Bool(true),
+			CannotBeRanked:       proto.Bool(false),
+		},
+		StatusAttributions: []*waStatusAttributions.StatusAttribution{
+			{
+				Type: waStatusAttributions.StatusAttribution_NEWSLETTER_STATUS.Enum(),
+			},
+		},
+	}
+
+	var newsletterStatusMsg *waE2E.Message
+	var mediaType string
+	var stanzaType string
+	var plainMediaType string
+	var mediaHandle string
+
+	switch data.Type {
+	case "text":
+		newsletterStatusMsg = &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(data.Text),
+				ContextInfo: newsletterStatusCtx,
+			},
+		}
+		mediaType = "NewsletterStatusTextMessage"
+		stanzaType = "text"
+
+	case "image":
+		mime, _ := mimetype.DetectReader(bytes.NewReader(fileData))
+		mimeType := mime.String()
+		if mimeType != "image/jpeg" && mimeType != "image/png" && mimeType != "image/webp" {
+			return nil, fmt.Errorf("invalid file format: '%s'. Only 'image/jpeg', 'image/png' and 'image/webp' are accepted", mimeType)
+		}
+		if mimeType == "image/webp" {
+			if converted, convErr := convertWebPToJPEG(fileData); convErr == nil {
+				fileData = converted
+			}
+			mimeType = "image/jpeg"
+		}
+
+		uploaded, err := client.UploadNewsletter(context.Background(), fileData, whatsmeow.MediaImage)
+		if err != nil {
+			return nil, err
+		}
+
+		jpegThumb := makeJPEGThumbnail(fileData, 160)
+		imgW, imgH := getImageDimensions(fileData)
+		imgMsg := &waE2E.ImageMessage{
+			Caption:       proto.String(data.Caption),
+			URL:           proto.String(uploaded.URL),
+			DirectPath:    proto.String(uploaded.DirectPath),
+			Mimetype:      proto.String(mimeType),
+			FileSHA256:    uploaded.FileSHA256,
+			FileLength:    proto.Uint64(uploaded.FileLength),
+			JPEGThumbnail: jpegThumb,
+			ContextInfo:   newsletterStatusCtx,
+		}
+		if imgW > 0 && imgH > 0 {
+			imgMsg.Width = proto.Uint32(imgW)
+			imgMsg.Height = proto.Uint32(imgH)
+		}
+		newsletterStatusMsg = &waE2E.Message{ImageMessage: imgMsg}
+		mediaType = "NewsletterStatusImageMessage"
+		stanzaType = "media"
+		plainMediaType = "image"
+		mediaHandle = uploaded.Handle
+
+	case "video":
+		mime, _ := mimetype.DetectReader(bytes.NewReader(fileData))
+		mimeType := mime.String()
+		if mimeType != "video/mp4" {
+			return nil, fmt.Errorf("invalid file format: '%s'. Only 'video/mp4' is accepted", mimeType)
+		}
+
+		uploaded, err := client.UploadNewsletter(context.Background(), fileData, whatsmeow.MediaVideo)
+		if err != nil {
+			return nil, err
+		}
+
+		newsletterStatusMsg = &waE2E.Message{
+			VideoMessage: &waE2E.VideoMessage{
+				Caption:     proto.String(data.Caption),
+				URL:         proto.String(uploaded.URL),
+				DirectPath:  proto.String(uploaded.DirectPath),
+				Mimetype:    proto.String(mimeType),
+				FileSHA256:  uploaded.FileSHA256,
+				FileLength:  proto.Uint64(uploaded.FileLength),
+				ContextInfo: newsletterStatusCtx,
+			},
+		}
+		mediaType = "NewsletterStatusVideoMessage"
+		stanzaType = "media"
+		plainMediaType = "video"
+		mediaHandle = uploaded.Handle
+
+	default:
+		return nil, errors.New("type must be 'image', 'video' or 'text'")
+	}
+
+	msgSecret := make([]byte, 32)
+	_, _ = crypto_rand.Read(msgSecret)
+	newsletterStatusMsg.MessageContextInfo = &waE2E.MessageContextInfo{
+		MessageSecret: msgSecret,
+	}
+
+	plaintextBytes, err := proto.Marshal(newsletterStatusMsg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal newsletter status protobuf: %w", err)
+	}
+
+	messageID := data.Id
+	if messageID == "" {
+		messageID = client.GenerateMessageID()
+	}
+
+	stanzaTag := strings.ToLower(strings.TrimSpace(data.StanzaTag))
+	if stanzaTag == "" {
+		stanzaTag = "status"
+	}
+
+	nodeAttrs := waBinary.Attrs{
+		"to":   recipient,
+		"id":   messageID,
+		"type": stanzaType,
+	}
+	if mediaHandle != "" {
+		nodeAttrs["media_id"] = mediaHandle
+	}
+
+	plaintextAttrs := waBinary.Attrs{}
+	if plainMediaType != "" {
+		plaintextAttrs["mediatype"] = plainMediaType
+	}
+
+	node := waBinary.Node{
+		Tag:   stanzaTag,
+		Attrs: nodeAttrs,
+		Content: []waBinary.Node{
+			{
+				Tag:     "plaintext",
+				Attrs:   plaintextAttrs,
+				Content: plaintextBytes,
+			},
+		},
+	}
+
+	internals := client.DangerousInternals()
+	respChan := internals.WaitResponse(messageID)
+
+	ctxSend, cancelSend := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelSend()
+
+	if err := internals.SendNode(ctxSend, node); err != nil {
+		internals.CancelResponse(messageID, respChan)
+		return nil, fmt.Errorf("failed to send newsletter status node: %w", err)
+	}
+
+	var serverID types.MessageServerID
+	select {
+	case respNode := <-respChan:
+		if respNode != nil {
+			ag := respNode.AttrGetter()
+			if errCode := ag.OptionalInt("error"); errCode != 0 {
+				return nil, fmt.Errorf("whatsapp rejected newsletter status (tag=%s, error=%d, attrs=%v)", stanzaTag, errCode, respNode.Attrs)
+			}
+			serverID = types.MessageServerID(ag.OptionalInt("server_id"))
+		}
+	case <-ctxSend.Done():
+		internals.CancelResponse(messageID, respChan)
+		return nil, fmt.Errorf("timeout waiting WhatsApp ack for newsletter status (tag=%s)", stanzaTag)
+	}
+
+	messageInfo := types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     recipient,
+			Sender:   recipient,
+			IsFromMe: true,
+			IsGroup:  false,
+		},
+		ID:                 messageID,
+		Timestamp:          time.Now(),
+		ServerID:           serverID,
+		Type:               mediaType,
+		MediaType:          plainMediaType,
+		IsNewsletterStatus: true,
+	}
+
+	messageSent := &MessageSendStruct{
+		Info:               messageInfo,
+		Message:            newsletterStatusMsg,
+		MessageContextInfo: newsletterStatusCtx,
+	}
+
+	s.sendStatusWebhook(messageSent, instance, "newsletter_"+data.Type)
+	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Newsletter status (%s, tag=%s) sent to %s (ID: %s, ServerID: %d)", instance.Id, data.Type, stanzaTag, recipient.String(), messageID, serverID)
 	return messageSent, nil
 }
 
