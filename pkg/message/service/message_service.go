@@ -78,8 +78,10 @@ type MessageStatusStruct struct {
 }
 
 type MessageStruct struct {
-	Chat      string `json:"chat"`
-	MessageID string `json:"messageId"`
+	Chat        string `json:"chat"`
+	MessageID   string `json:"messageId"`
+	Sender      string `json:"sender,omitempty"`
+	Participant string `json:"participant,omitempty"`
 }
 
 type EditMessageStruct struct {
@@ -470,28 +472,84 @@ func (m *messageService) DeleteMessageEveryone(data *MessageStruct, instance *in
 		return "", "", err
 	}
 
-	var ts time.Time
-
 	recipient, ok := utils.ParseJID(data.Chat)
 	if !ok {
 		m.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error validating message fields", instance.Id)
-		return "", "", errors.New("invalid phone number")
+		return "", "", errors.New("invalid chat jid")
+	}
+	recipient = utils.CanonicalJID(recipient).ToNonAD()
+
+	// EmptyJID mantém o comportamento padrão (apagar mensagem própria).
+	senderJID := types.EmptyJID
+
+	rawSender := strings.TrimSpace(data.Sender)
+	if rawSender == "" {
+		rawSender = strings.TrimSpace(data.Participant)
 	}
 
-	m.loggerWrapper.GetLogger(instance.Id).LogInfo("Revoking message %s from %s", data.MessageID, recipient)
+	if rawSender != "" {
+		parsedSender, ok := utils.ParseJID(rawSender)
+		if !ok {
+			m.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Invalid sender JID for revoke: %s", instance.Id, rawSender)
+			return "", "", errors.New("invalid sender jid")
+		}
+		senderJID = utils.CanonicalJID(parsedSender).ToNonAD()
+
+		// Se o remetente informado for o próprio chip (PN ou LID), força self-revoke.
+		if client.Store.ID != nil {
+			ownPN := client.Store.ID.ToNonAD()
+			if senderJID.User == ownPN.User && senderJID.Server == ownPN.Server {
+				senderJID = types.EmptyJID
+			} else if client.Store.LIDs != nil {
+				if ownLID, lidErr := client.Store.LIDs.GetLIDForPN(context.Background(), ownPN); lidErr == nil && !ownLID.IsEmpty() {
+					ownLID = ownLID.ToNonAD()
+					if senderJID.User == ownLID.User && senderJID.Server == ownLID.Server {
+						senderJID = types.EmptyJID
+					}
+				}
+			}
+		}
+
+		// Em grupos, alinha o JID do autor (LID vs PN) com o AddressingMode do grupo.
+		if !senderJID.IsEmpty() && recipient.Server == "g.us" {
+			if groupInfo, gErr := client.GetGroupInfo(context.Background(), recipient); gErr == nil && groupInfo != nil && client.Store.LIDs != nil {
+				switch groupInfo.AddressingMode {
+				case types.AddressingModeLID:
+					if senderJID.Server == types.DefaultUserServer {
+						if lid, lErr := client.Store.LIDs.GetLIDForPN(context.Background(), senderJID); lErr == nil && !lid.IsEmpty() {
+							senderJID = lid.ToNonAD()
+						}
+					}
+				case types.AddressingModePN:
+					if senderJID.Server == "lid" {
+						if pn, pErr := client.Store.LIDs.GetPNForLID(context.Background(), senderJID); pErr == nil && !pn.IsEmpty() {
+							senderJID = pn.ToNonAD()
+						}
+					}
+				}
+			}
+		}
+	}
+
+	m.loggerWrapper.GetLogger(instance.Id).LogInfo(
+		"[%s] Revoking message %s in %s (sender: %s)",
+		instance.Id,
+		data.MessageID,
+		recipient.String(),
+		senderJID.String(),
+	)
 
 	resp, err := client.SendMessage(
 		context.Background(),
 		recipient,
-		client.BuildRevoke(recipient, types.EmptyJID, data.MessageID))
+		client.BuildRevoke(recipient, senderJID, data.MessageID),
+	)
 	if err != nil {
 		m.loggerWrapper.GetLogger(instance.Id).LogError("[%s] error revoking message: %v", instance.Id, err)
 		return "", "", err
 	}
 
-	response := resp.ID
-
-	return response, ts.String(), nil
+	return resp.ID, resp.Timestamp.String(), nil
 }
 
 func (m *messageService) EditMessage(data *EditMessageStruct, instance *instance_model.Instance) (string, string, error) {
